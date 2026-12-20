@@ -42,6 +42,9 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 ## Yoi bot (kenV1) runtime
 - Source: `Yoi/` (cloned from github.com/kensimart2/Yoi), `.env` in `Yoi/` holds `DISCORD_TOKEN`.
-- `src/instrumentation.ts` + `src/instrumentation-node.ts` start and watchdog the Yoi supervisor (`Yoi/server.ts`, port 3000) from the Next dev server: health check every 1s, auto-restart supervisor/bot, cleans orphan/duplicate bot processes, rotates `/tmp/yoi-server.log` at 2MB, and self-pings the preview to keep the sandbox awake.
+- `scripts/yoi-watchdog.mjs` is the real supervisor: 1s health checks on port 3000, auto-restarts the Yoi supervisor (`Yoi/server.ts`) and bot, cleans orphan/duplicate bot processes, truncates `/tmp/yoi-server.log` at 2MB, and pings the preview.
+- It runs as systemd service `kenv1-watchdog.service` (enabled, `Restart=always`), independent of `next dev`, so dev-server restarts or sandbox resume don't kill it.
+- To stop the sandbox from being paused while idle, the watchdog POSTs `{IDEAVO_SERVER_URL}/api/sandbox/heartbeat` every 25s with `x-proxy-token: IDEAVO_SERVICE_TOKEN` (token read from the running ideavo-code process env). State is in `/tmp/kenv1-watchdog-state.json` (`lastHeartbeatStatus`, `lastPingStatus`, etc.).
+- `src/instrumentation.ts` + `src/instrumentation-node.ts` only ensure the watchdog process is running (spawn if `/tmp/kenv1-watchdog.pid` is dead) when the Next dev server starts.
 - `next.config.ts` rewrites all non-Next paths to `127.0.0.1:3000` so the bot web console is served through the preview on port 4000.
-- Manual controls: `POST /api/bot/start|stop|restart`, `POST /api/bot/token` on port 3000 (or via preview `/api/...`).
+- Manual controls: `POST /api/bot/start|stop|restart`, `POST /api/bot/token` on port 3000 (or via preview `/api/...`); `sudo systemctl restart kenv1-watchdog` to restart the watchdog.
