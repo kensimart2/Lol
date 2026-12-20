@@ -39,3 +39,9 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
  
 <!-- END:nextjs-agent-rules -->
+
+## Yoi bot (kenV1) runtime
+- Source: `Yoi/` (cloned from github.com/kensimart2/Yoi), `.env` in `Yoi/` holds `DISCORD_TOKEN`.
+- `src/instrumentation.ts` + `src/instrumentation-node.ts` start and watchdog the Yoi supervisor (`Yoi/server.ts`, port 3000) from the Next dev server: health check every 1s, auto-restart supervisor/bot, cleans orphan/duplicate bot processes, rotates `/tmp/yoi-server.log` at 2MB, and self-pings the preview to keep the sandbox awake.
+- `next.config.ts` rewrites all non-Next paths to `127.0.0.1:3000` so the bot web console is served through the preview on port 4000.
+- Manual controls: `POST /api/bot/start|stop|restart`, `POST /api/bot/token` on port 3000 (or via preview `/api/...`).
