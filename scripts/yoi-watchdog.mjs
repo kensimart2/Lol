@@ -13,14 +13,21 @@ const PREVIEW_PORT = Number(process.env.PREVIEW_PORT ?? 4000);
 const LOG_FILE = "/tmp/yoi-server.log";
 const PID_FILE = "/tmp/kenv1-watchdog.pid";
 const STATE_FILE = "/tmp/kenv1-watchdog-state.json";
+const EVENT_LOG = "/tmp/kenv1-events.log";
+const PREVIEW_LOG = "/tmp/kenv1-next.log";
 const SPAWN_LOCK_DIR = "/tmp/yoi-supervisor-spawn.lock";
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const CHECK_INTERVAL_MS = 1000;
 const HEALTH_TIMEOUT_MS = 1500;
 const SPAWN_WAIT_MS = 8000;
 const PING_INTERVAL_MS = 20_000;
-const IDEAVO_HEARTBEAT_INTERVAL_MS = 25_000;
+const IDEAVO_HEARTBEAT_INTERVAL_MS = 15_000;
 const BOT_HEAL_COOLDOWN_MS = 20_000;
+const PREVIEW_CHECK_INTERVAL_MS = 5_000;
+const PREVIEW_SPAWN_GRACE_MS = 90_000;
+const PREVIEW_RESTART_COOLDOWN_MS = 120_000;
+const PREVIEW_STALE_RESTART_MS = 300_000;
+const TOKEN_SCAN_INTERVAL_MS = 60_000;
 
 const state = {
   startedAt: new Date().toISOString(),
@@ -31,11 +38,45 @@ const state = {
   lastPublicPingStatus: null,
   lastHeartbeatAt: null,
   lastHeartbeatStatus: null,
+  lastHeartbeatOkAt: null,
+  lastHeartbeatError: null,
+  heartbeatFailStreak: 0,
+  heartbeatTokenExp: null,
+  heartbeatTokenPid: null,
   lastSpawnAt: null,
   spawnCount: 0,
   lastBotHealAt: null,
   lastError: null,
+  lastTickAt: null,
+  lastResumeAt: null,
+  lastObservedGapMs: null,
+  lastPreviewOkAt: null,
+  previewFailStreak: 0,
+  previewSpawnCount: 0,
+  lastPreviewSpawnAt: null,
+  lastPreviewRestartAt: null,
 };
+
+function logEvent(kind, detail = "") {
+  const line = `${new Date().toISOString()} ${kind}${detail ? ` ${detail}` : ""}`;
+  try {
+    fs.appendFileSync(EVENT_LOG, `${line}\n`);
+    try {
+      const st = fs.statSync(EVENT_LOG);
+      if (st.size > 512 * 1024) fs.truncateSync(EVENT_LOG, 0);
+    } catch {
+      // ignore
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    console.log(`[watchdog] ${line}`);
+  } catch {
+    // ignore
+  }
+}
+
 
 function persistState() {
   try {
@@ -395,6 +436,8 @@ function readSandboxId() {
 }
 
 let cachedIdeavoSession = null;
+let lastTokenScanAt = 0;
+let heartbeatInFlight = false;
 
 function parseEnviron(raw) {
   const env = {};
@@ -405,78 +448,169 @@ function parseEnviron(raw) {
   return env;
 }
 
-function readIdeavoSession() {
+function decodeTokenExp(token) {
+  try {
+    const payload = String(token).split(".")[1];
+    if (!payload) return 0;
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const parsed = JSON.parse(Buffer.from(normalized, "base64").toString("utf8"));
+    return typeof parsed.exp === "number" ? parsed.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function scanIdeavoSession() {
+  const nowMs = Date.now();
+  let best = null;
+  const consider = (pid, token, server) => {
+    if (!token || !server) return;
+    const exp = decodeTokenExp(token);
+    if (exp && exp < nowMs - 30_000) return;
+    if (!best || exp > best.exp) {
+      best = { token, server, pid, exp };
+    }
+  };
+  consider(
+    process.pid,
+    (process.env.IDEAVO_SERVICE_TOKEN ?? "").trim(),
+    (process.env.IDEAVO_SERVER_URL ?? "").trim(),
+  );
+  try {
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (pid === process.pid) continue;
+      try {
+        const env = parseEnviron(fs.readFileSync(`/proc/${pid}/environ`, "utf8"));
+        if (env.IDEAVO_SERVICE_TOKEN && env.IDEAVO_SERVER_URL) {
+          consider(pid, env.IDEAVO_SERVICE_TOKEN.trim(), env.IDEAVO_SERVER_URL.trim());
+        }
+      } catch {
+        // process gone or not readable
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return best;
+}
+
+function readIdeavoSession(force = false) {
+  const nowMs = Date.now();
+  const cachedExp = cachedIdeavoSession ? cachedIdeavoSession.exp || 0 : 0;
+  const cachedExpiring = cachedExp !== 0 && cachedExp - nowMs < 10 * 60_000;
+  const cacheFresh =
+    !force &&
+    cachedIdeavoSession &&
+    cachedIdeavoSession.token &&
+    cachedIdeavoSession.server &&
+    !cachedExpiring &&
+    nowMs - lastTokenScanAt < TOKEN_SCAN_INTERVAL_MS;
+  if (cacheFresh) return cachedIdeavoSession;
+
+  const scanned = scanIdeavoSession();
+  lastTokenScanAt = nowMs;
+  if (scanned) {
+    if (cachedIdeavoSession && cachedIdeavoSession.token !== scanned.token) {
+      const expText = scanned.exp ? new Date(scanned.exp).toISOString() : "unknown";
+      logEvent("token_refreshed", `pid=${scanned.pid} exp=${expText}`);
+    }
+    cachedIdeavoSession = scanned;
+    return cachedIdeavoSession;
+  }
   if (cachedIdeavoSession && cachedIdeavoSession.token && cachedIdeavoSession.server) {
     return cachedIdeavoSession;
   }
-  let token = (process.env.IDEAVO_SERVICE_TOKEN ?? "").trim();
-  let server = (process.env.IDEAVO_SERVER_URL ?? "").trim();
-  if (!token || !server) {
-    try {
-      for (const entry of fs.readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry)) continue;
-        const pid = Number(entry);
-        if (pid === process.pid) continue;
-        try {
-          const env = parseEnviron(fs.readFileSync(`/proc/${pid}/environ`, "utf8"));
-          if (env.IDEAVO_SERVICE_TOKEN && env.IDEAVO_SERVER_URL) {
-            token = env.IDEAVO_SERVICE_TOKEN.trim();
-            server = env.IDEAVO_SERVER_URL.trim();
-            break;
-          }
-        } catch {
-          // process gone or not readable
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (token && server) {
-    cachedIdeavoSession = { token, server };
-    return cachedIdeavoSession;
-  }
-  return { token: "", server: "" };
+  return { token: "", server: "", pid: null, exp: 0 };
 }
 
 function sendIdeavoHeartbeat() {
-  const { token, server } = readIdeavoSession();
-  if (!token || !server) return;
+  if (heartbeatInFlight) return;
+  const { token, server, pid, exp } = readIdeavoSession(false);
+  state.heartbeatTokenExp = exp ? new Date(exp).toISOString() : null;
+  state.heartbeatTokenPid = pid ?? null;
+  if (!token || !server) {
+    state.lastHeartbeatAt = new Date().toISOString();
+    state.lastHeartbeatStatus = 0;
+    state.heartbeatFailStreak += 1;
+    state.lastHeartbeatError = "missing IDEAVO_SERVICE_TOKEN/IDEAVO_SERVER_URL";
+    if (state.heartbeatFailStreak === 1 || state.heartbeatFailStreak % 20 === 0) {
+      logEvent("heartbeat_failed", `status=0 streak=${state.heartbeatFailStreak} ${state.lastHeartbeatError}`);
+    }
+    return;
+  }
   let target;
   try {
     target = new URL("/api/sandbox/heartbeat", server);
   } catch {
     return;
   }
+  const transport = target.protocol === "http:" ? http : https;
+  const body = "{}";
+  let finished = false;
+  const finish = (status, errorText) => {
+    if (finished) return;
+    finished = true;
+    heartbeatInFlight = false;
+    state.lastHeartbeatAt = new Date().toISOString();
+    state.lastHeartbeatStatus = status;
+    if (status === 200) {
+      if (state.heartbeatFailStreak > 0) {
+        logEvent("heartbeat_recovered", `after=${state.heartbeatFailStreak} failures`);
+      }
+      state.heartbeatFailStreak = 0;
+      state.lastHeartbeatOkAt = state.lastHeartbeatAt;
+      state.lastHeartbeatError = null;
+    } else {
+      state.heartbeatFailStreak += 1;
+      state.lastHeartbeatError = errorText || `HTTP ${status}`;
+      if (state.heartbeatFailStreak === 1 || state.heartbeatFailStreak % 10 === 0) {
+        logEvent(
+          "heartbeat_failed",
+          `status=${status} streak=${state.heartbeatFailStreak} ${state.lastHeartbeatError}`,
+        );
+      }
+      cachedIdeavoSession = null;
+      lastTokenScanAt = 0;
+    }
+  };
+  heartbeatInFlight = true;
   try {
-    const body = "{}";
-    const req = https.request(
+    const req = transport.request(
       {
         host: target.hostname,
-        port: target.port || 443,
-        path: target.pathname,
+        port: target.port || (target.protocol === "http:" ? 80 : 443),
+        path: `${target.pathname}${target.search}`,
         method: "POST",
-        timeout: 10000,
+        timeout: 10_000,
         headers: {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body),
           "x-proxy-token": token,
+          "User-Agent": "kenV1-keepalive",
         },
       },
       (res) => {
-        res.resume();
-        state.lastHeartbeatAt = new Date().toISOString();
-        state.lastHeartbeatStatus = res.statusCode ?? 0;
+        const chunks = [];
+        res.on("data", (chunk) => {
+          if (chunks.length < 4) chunks.push(Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8").slice(0, 200);
+          finish(res.statusCode ?? 0, res.statusCode === 200 ? "" : `HTTP ${res.statusCode} ${text}`);
+        });
+        res.on("error", (err) => finish(0, `response:${err.message}`));
       },
     );
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => {
-      state.lastHeartbeatAt = new Date().toISOString();
-      state.lastHeartbeatStatus = 0;
+    req.on("timeout", () => {
+      req.destroy();
+      finish(0, "timeout");
     });
+    req.on("error", (err) => finish(0, err.message));
     req.end(body);
-  } catch {
-    // ignore
+  } catch (err) {
+    finish(0, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -515,6 +649,103 @@ function pingPublicPreview() {
   }
 }
 
+function findPreviewPids() {
+  const pids = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return pids;
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid || pid === process.ppid) continue;
+    const info = readProc(pid);
+    if (!info) continue;
+    let cwd = "";
+    try {
+      cwd = path.resolve(info.cwd);
+    } catch {
+      continue;
+    }
+    if (cwd !== ROOT) continue;
+    const argv = info.cmdline;
+    const first = path.basename(argv[0] || "");
+    const hasNextBin = argv.some(
+      (arg) =>
+        /node_modules\/\.bin\/next$/.test(arg) ||
+        /next\/dist\/bin\/next/.test(arg) ||
+        /next\/dist\/server\/lib\/start-server/.test(arg),
+    );
+    const isNextServer = first.startsWith("next-server");
+    const isNextDev =
+      hasNextBin ||
+      (argv.includes("dev") && (first === "next" || argv.some((arg) => path.basename(arg) === "next")));
+    const isBunRunDev = first === "bun" && argv[1] === "run" && argv[2] === "dev";
+    if (isNextServer || isNextDev || isBunRunDev) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
+
+function spawnPreview() {
+  try {
+    const out = fs.openSync(PREVIEW_LOG, "a");
+    const child = spawn("bun", ["run", "dev", "--port", String(PREVIEW_PORT)], {
+      cwd: ROOT,
+      env: { ...process.env, PORT: String(PREVIEW_PORT) },
+      stdio: ["ignore", out, out],
+      detached: true,
+    });
+    child.unref();
+    fs.closeSync(out);
+  } catch (err) {
+    logEvent("preview_spawn_error", err instanceof Error ? err.message : String(err));
+  }
+}
+
+let lastResumeGraceUntil = 0;
+let previewDownSince = 0;
+let lastPreviewCheckAt = 0;
+
+async function checkPreviewHealth() {
+  const open = await isPortOpen(PREVIEW_PORT);
+  if (open) {
+    state.lastPreviewOkAt = new Date().toISOString();
+    state.previewFailStreak = 0;
+    previewDownSince = 0;
+    return;
+  }
+  state.previewFailStreak += 1;
+  if (!previewDownSince) previewDownSince = Date.now();
+  const now = Date.now();
+  if (now < lastResumeGraceUntil) return;
+  const downFor = now - previewDownSince;
+  if (downFor < PREVIEW_SPAWN_GRACE_MS) return;
+  const pids = findPreviewPids();
+  const lastRestartMs = state.lastPreviewRestartAt ? Date.parse(state.lastPreviewRestartAt) : 0;
+  if (now - lastRestartMs < PREVIEW_RESTART_COOLDOWN_MS) return;
+  if (pids.length === 0) {
+    logEvent("preview_down", `downFor=${Math.round(downFor / 1000)}s spawning next dev`);
+    spawnPreview();
+    state.lastPreviewSpawnAt = new Date().toISOString();
+    state.previewSpawnCount += 1;
+    state.lastPreviewRestartAt = state.lastPreviewSpawnAt;
+  } else if (downFor >= PREVIEW_STALE_RESTART_MS) {
+    logEvent(
+      "preview_hung",
+      `downFor=${Math.round(downFor / 1000)}s restarting pids=${pids.join(",")}`,
+    );
+    await killPids(pids, 2000);
+    spawnPreview();
+    state.lastPreviewSpawnAt = new Date().toISOString();
+    state.previewSpawnCount += 1;
+    state.lastPreviewRestartAt = state.lastPreviewSpawnAt;
+  }
+}
+
 let checking = false;
 let healthFailures = 0;
 let lastLogCheck = 0;
@@ -524,7 +755,17 @@ async function tick() {
   if (checking) return;
   checking = true;
   try {
-    state.lastHealthCheckAt = new Date().toISOString();
+    const nowMs = Date.now();
+    const prevTickMs = state.lastTickAt ? Date.parse(state.lastTickAt) : 0;
+    if (prevTickMs && nowMs - prevTickMs > 15_000) {
+      const gapMs = nowMs - prevTickMs;
+      state.lastObservedGapMs = gapMs;
+      state.lastResumeAt = new Date(nowMs).toISOString();
+      lastResumeGraceUntil = nowMs + PREVIEW_SPAWN_GRACE_MS;
+      logEvent("timer_gap", `gap=${Math.round(gapMs / 1000)}s (sandbox pause/resume or stall)`);
+    }
+    state.lastTickAt = new Date(nowMs).toISOString();
+    state.lastHealthCheckAt = state.lastTickAt;
     if (!(await isPortOpen(YOI_PORT))) {
       healthFailures = 0;
       await ensureYoi();
@@ -540,13 +781,16 @@ async function tick() {
         await ensureYoi();
       }
     }
-    const now = Date.now();
-    if (now - lastLogCheck > 30_000) {
-      lastLogCheck = now;
+    if (nowMs - lastPreviewCheckAt >= PREVIEW_CHECK_INTERVAL_MS) {
+      lastPreviewCheckAt = nowMs;
+      await checkPreviewHealth();
+    }
+    if (nowMs - lastLogCheck > 30_000) {
+      lastLogCheck = nowMs;
       rotateLogIfNeeded();
     }
-    if (now - lastStatePersist > 5_000) {
-      lastStatePersist = now;
+    if (nowMs - lastStatePersist > 5_000) {
+      lastStatePersist = nowMs;
       persistState();
     }
   } catch (err) {
@@ -570,6 +814,7 @@ async function main() {
     persistState();
   });
 
+  logEvent("watchdog_start", `pid=${process.pid}`);
   persistState();
   await ensureYoi();
 
