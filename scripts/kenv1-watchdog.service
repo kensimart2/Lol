@@ -1,0 +1,27 @@
+[Unit]
+Description=kenV1 Yoi watchdog (Discord bot + preview keep-alive)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+WatchdogSec=60
+TimeoutStartSec=30
+User=user
+Group=user
+WorkingDirectory=/home/user/project/Yoi
+ExecStart=/usr/local/bin/node /home/user/project/scripts/yoi-watchdog.mjs
+Restart=always
+RestartSec=2
+KillMode=process
+TimeoutStopSec=5
+OOMScoreAdjust=-800
+StandardOutput=append:/tmp/kenv1-watchdog.log
+StandardError=append:/tmp/kenv1-watchdog.log
+Environment=HOME=/home/user
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=multi-user.target

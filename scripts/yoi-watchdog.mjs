@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -28,6 +28,10 @@ const PREVIEW_SPAWN_GRACE_MS = 90_000;
 const PREVIEW_RESTART_COOLDOWN_MS = 120_000;
 const PREVIEW_STALE_RESTART_MS = 300_000;
 const TOKEN_SCAN_INTERVAL_MS = 60_000;
+const BOT_HEARTBEAT_STALE_MS = 90_000;
+const BOT_HEARTBEAT_PATH = "/tmp/kenv1-bot-heartbeat";
+const PREVIEW_MAX_RSS_KB = 1_500_000;
+const PREVIEW_HIGH_MEM_STREAK_LIMIT = 3;
 
 const state = {
   startedAt: new Date().toISOString(),
@@ -53,6 +57,7 @@ const state = {
   lastPreviewOkAt: null,
   previewFailStreak: 0,
   previewSpawnCount: 0,
+  previewMemoryKb: null,
   lastPreviewSpawnAt: null,
   lastPreviewRestartAt: null,
 };
@@ -277,13 +282,64 @@ async function killStaleYoi() {
 }
 
 function rotateLogIfNeeded() {
-  try {
-    const stat = fs.statSync(LOG_FILE);
-    if (stat.size > MAX_LOG_BYTES) {
-      fs.truncateSync(LOG_FILE, 0);
+  const targets = [
+    [LOG_FILE, MAX_LOG_BYTES],
+    ["/tmp/kenv1-watchdog.log", MAX_LOG_BYTES],
+    [PREVIEW_LOG, MAX_LOG_BYTES],
+    [EVENT_LOG, 512 * 1024],
+  ];
+  for (const [file, limit] of targets) {
+    try {
+      const stat = fs.statSync(file);
+      if (stat.size > limit) {
+        fs.truncateSync(file, 0);
+      }
+    } catch {
+      // file doesn't exist yet
     }
+  }
+}
+
+function notifySystemd(payload) {
+  const socketPath = process.env.NOTIFY_SOCKET;
+  if (!socketPath) return;
+  const script = [
+    "import os, socket, sys",
+    "p = os.environ.get('NOTIFY_SOCKET')",
+    "if not p: sys.exit(0)",
+    "if p.startswith('@'): p = '\\0' + p[1:]",
+    "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)",
+    "try:",
+    "    s.sendto(sys.argv[1].encode(), p)",
+    "except Exception:",
+    "    pass",
+  ].join("\n");
+  try {
+    spawnSync("python3", ["-c", script, payload], {
+      stdio: "ignore",
+      timeout: 3000,
+    });
   } catch {
-    // file doesn't exist yet
+    // ignore
+  }
+}
+
+function readBotHeartbeatAgeMs() {
+  try {
+    const stat = fs.statSync(BOT_HEARTBEAT_PATH);
+    return Date.now() - stat.mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
+function readProcessRssKb(pid) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+    const match = raw.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    return match ? Number.parseInt(match[1], 10) : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -401,6 +457,25 @@ async function healBotIfNeeded(status) {
 
   if (alive || botState === "starting" || botState === "standby") {
     botErrorStreak = 0;
+    if (alive && botState === "online") {
+      const hbAge = readBotHeartbeatAgeMs();
+      const uptime = typeof status.bot_uptime_s === "number" ? status.bot_uptime_s : 0;
+      if (hbAge >= BOT_HEARTBEAT_STALE_MS && uptime > 120) {
+        if (Date.now() - lastBotHealAt >= BOT_HEAL_COOLDOWN_MS) {
+          lastBotHealAt = Date.now();
+          logEvent(
+            "bot_stale_heartbeat",
+            `age=${Math.round(hbAge / 1000)}s uptime=${uptime}s restarting bot`,
+          );
+          const res = await httpJson(YOI_PORT, "POST", "/api/bot/restart", 3000);
+          if (res.status !== 200) {
+            await httpJson(YOI_PORT, "POST", "/api/bot/start", 3000);
+          }
+          state.lastBotHealAt = new Date().toISOString();
+          persistState();
+        }
+      }
+    }
     return;
   }
 
@@ -438,6 +513,7 @@ function readSandboxId() {
 let cachedIdeavoSession = null;
 let lastTokenScanAt = 0;
 let heartbeatInFlight = false;
+let heartbeatRetryTimer = null;
 
 function parseEnviron(raw) {
   const env = {};
@@ -562,10 +638,14 @@ function sendIdeavoHeartbeat() {
       state.heartbeatFailStreak = 0;
       state.lastHeartbeatOkAt = state.lastHeartbeatAt;
       state.lastHeartbeatError = null;
+      if (heartbeatRetryTimer) {
+        clearTimeout(heartbeatRetryTimer);
+        heartbeatRetryTimer = null;
+      }
     } else {
       state.heartbeatFailStreak += 1;
       state.lastHeartbeatError = errorText || `HTTP ${status}`;
-      if (state.heartbeatFailStreak === 1 || state.heartbeatFailStreak % 10 === 0) {
+      if (state.heartbeatFailStreak === 1 || state.heartbeatFailStreak === 3 || state.heartbeatFailStreak % 10 === 0) {
         logEvent(
           "heartbeat_failed",
           `status=${status} streak=${state.heartbeatFailStreak} ${state.lastHeartbeatError}`,
@@ -573,6 +653,13 @@ function sendIdeavoHeartbeat() {
       }
       cachedIdeavoSession = null;
       lastTokenScanAt = 0;
+      if (!heartbeatRetryTimer && state.heartbeatFailStreak <= 3) {
+        heartbeatRetryTimer = setTimeout(() => {
+          heartbeatRetryTimer = null;
+          sendIdeavoHeartbeat();
+        }, 2000);
+        heartbeatRetryTimer.unref?.();
+      }
     }
   };
   heartbeatInFlight = true;
@@ -709,6 +796,7 @@ function spawnPreview() {
 let lastResumeGraceUntil = 0;
 let previewDownSince = 0;
 let lastPreviewCheckAt = 0;
+let previewHighMemStreak = 0;
 
 async function checkPreviewHealth() {
   const open = await isPortOpen(PREVIEW_PORT);
@@ -716,6 +804,36 @@ async function checkPreviewHealth() {
     state.lastPreviewOkAt = new Date().toISOString();
     state.previewFailStreak = 0;
     previewDownSince = 0;
+    const pids = findPreviewPids();
+    let maxRssKb = 0;
+    for (const pid of pids) {
+      const rss = readProcessRssKb(pid);
+      if (rss > maxRssKb) maxRssKb = rss;
+    }
+    if (maxRssKb > 0) state.previewMemoryKb = maxRssKb;
+    const nowMem = Date.now();
+    const lastRestartMsMem = state.lastPreviewRestartAt ? Date.parse(state.lastPreviewRestartAt) : 0;
+    if (
+      maxRssKb > PREVIEW_MAX_RSS_KB &&
+      nowMem > lastResumeGraceUntil &&
+      nowMem - lastRestartMsMem >= PREVIEW_RESTART_COOLDOWN_MS
+    ) {
+      previewHighMemStreak += 1;
+      if (previewHighMemStreak >= PREVIEW_HIGH_MEM_STREAK_LIMIT) {
+        previewHighMemStreak = 0;
+        logEvent(
+          "preview_high_memory",
+          `rss=${Math.round(maxRssKb / 1024)}MiB restarting pids=${pids.join(",")}`,
+        );
+        await killPids(pids, 2000);
+        spawnPreview();
+        state.lastPreviewSpawnAt = new Date().toISOString();
+        state.previewSpawnCount += 1;
+        state.lastPreviewRestartAt = state.lastPreviewSpawnAt;
+      }
+    } else {
+      previewHighMemStreak = 0;
+    }
     return;
   }
   state.previewFailStreak += 1;
@@ -815,6 +933,10 @@ async function main() {
   });
 
   logEvent("watchdog_start", `pid=${process.pid}`);
+  notifySystemd("READY=1");
+  setInterval(() => {
+    notifySystemd("WATCHDOG=1");
+  }, 15_000);
   persistState();
   await ensureYoi();
 
